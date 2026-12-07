@@ -1,0 +1,19 @@
+{
+  "java.import.gradle.java.home": "/opt/jdk-27.0.1.0.2+1",
+  "java.jdt.ls.java.home": "/opt/jdk-27.0.1.0.2+1",
+  "gradle.nestedProjects": [
+    "android"
+  ],
+  "files.eol": "\n",
+  "editor.formatOnSave": false,
+  "files.exclude": {
+    "**/.gradle": true,
+    "**/.kotlin": true,
+    "**/build": true
+  },
+  "search.exclude": {
+    "**/.gradle": true,
+    "**/.kotlin": true,
+    "**/build": true
+  }
+}

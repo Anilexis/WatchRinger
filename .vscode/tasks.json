@@ -1,0 +1,64 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Verify Environment",
+      "type": "shell",
+      "command": "./scripts/verify-env.sh",
+      "problemMatcher": []
+    },
+    {
+      "label": "Gradle: Test Core",
+      "type": "shell",
+      "command": "./gradlew :core:test",
+      "options": {
+        "cwd": "${workspaceFolder}/android"
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Gradle: Build Debug APKs",
+      "type": "shell",
+      "command": "./gradlew :phone:assembleDebug :wear:assembleDebug",
+      "options": {
+        "cwd": "${workspaceFolder}/android"
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Gradle: Lint",
+      "type": "shell",
+      "command": "./gradlew :phone:lintDebug :wear:lintDebug",
+      "options": {
+        "cwd": "${workspaceFolder}/android"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Ktlint: Check",
+      "type": "shell",
+      "command": "ktlint \"android/*/src/**/*.kt\"",
+      "problemMatcher": []
+    },
+    {
+      "label": "APK Info & SHA-256",
+      "type": "shell",
+      "command": "./scripts/apk-info.sh",
+      "problemMatcher": []
+    },
+    {
+      "label": "ADB: Devices",
+      "type": "shell",
+      "command": "adb devices -l",
+      "problemMatcher": []
+    }
+  ]
+}
