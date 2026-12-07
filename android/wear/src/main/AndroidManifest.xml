@@ -3,21 +3,59 @@
 
   <uses-feature android:name="android.hardware.type.watch" />
 
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
   <application
+    android:name=".WatchWearApp"
     android:allowBackup="false"
+    android:icon="@mipmap/ic_launcher"
     android:label="@string/app_name"
-    android:supportsRtl="true">
+    android:roundIcon="@mipmap/ic_launcher_round"
+    android:supportsRtl="true"
+    android:theme="@style/Theme.WatchRingerWear">
+
     <meta-data
       android:name="com.google.android.wearable.standalone"
       android:value="false" />
 
     <activity
       android:name=".MainActivity"
-      android:exported="true">
+      android:exported="true"
+      android:launchMode="singleTop">
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
     </activity>
+
+    <service
+      android:name=".service.WatchSensorService"
+      android:exported="false"
+      android:foregroundServiceType="specialUse">
+      <property
+        android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+        android:value="Event-driven off-body wear sensor forwarding to paired phone via Wear OS Data Layer" />
+    </service>
+
+    <service
+      android:name=".wear.WatchWearListenerService"
+      android:exported="true">
+      <intent-filter>
+        <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+        <data
+          android:host="*"
+          android:pathPrefix="/watchringer/v1"
+          android:scheme="wear" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="com.google.android.gms.wearable.CAPABILITY_CHANGED" />
+        <data
+          android:host="*"
+          android:pathPrefix="/watch_ringer_controller_v1"
+          android:scheme="wear" />
+      </intent-filter>
+    </service>
   </application>
 </manifest>

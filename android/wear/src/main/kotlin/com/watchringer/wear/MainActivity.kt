@@ -1,37 +1,45 @@
 package com.watchringer.wear
 
+import android.Manifest
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import androidx.wear.compose.material3.MaterialTheme
-import androidx.wear.compose.material3.Text
-import com.watchringer.core.ProtocolConstants
-import com.watchringer.core.WearState
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.watchringer.wear.ui.WatchMainScreen
+import com.watchringer.wear.ui.theme.WatchRingerWearTheme
 
 class MainActivity : ComponentActivity() {
+    private val notificationsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {}
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val app = application as WatchWearApp
+
         setContent {
-            MaterialTheme {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(text = "WatchRinger Wear")
-                    Text(text = "State: ${WearState.UNKNOWN.name}")
-                    Text(text = "Proto v${ProtocolConstants.PROTOCOL_VERSION}")
-                }
+            val uiState by app.coordinator.uiState.collectAsStateWithLifecycle()
+
+            WatchRingerWearTheme {
+                WatchMainScreen(
+                    uiState = uiState,
+                    onToggleMonitoring = { enabled ->
+                        if (enabled) {
+                            notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                        app.coordinator.setMonitoringEnabled(enabled)
+                    },
+                    onPushStatus = app.coordinator::pushCurrentStateNow,
+                    onRespondPair = app.coordinator::respondToPairRequest
+                )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as? WatchWearApp)?.coordinator?.refreshPhoneNode()
     }
 }
