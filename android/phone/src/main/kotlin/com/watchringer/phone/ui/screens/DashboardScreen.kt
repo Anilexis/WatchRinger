@@ -72,11 +72,16 @@ fun DashboardScreen(
 
     val auto = uiState.automation
     val settings = uiState.settings
+    val hasBoundWatchWithHfp = settings.boundWatches.any { it.hfpKey.isNotBlank() }
+    val ohealthGateSatisfied = !settings.hasAnyOnePlusWatch || settings.ohealthConfirmed
     val canEnableActive = uiState.bluetoothPermissionGranted &&
-        !settings.boundNodeId.isNullOrBlank() &&
-        !settings.boundHfpAddress.isNullOrBlank() &&
-        settings.ohealthConfirmed &&
+        hasBoundWatchWithHfp &&
+        ohealthGateSatisfied &&
         settings.testCallConfirmed
+
+    val activeWatch = auto.activeWatch
+    val activeNearby = activeWatch?.nodeId?.let { it in uiState.nearbyNodeIds }
+        ?: settings.boundWatches.any { it.nodeId in uiState.nearbyNodeIds }
 
     Column(
         modifier = modifier
@@ -85,7 +90,6 @@ fun DashboardScreen(
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Alert banner for manual yield, errors, or multi-HFP conflict
         if (auto.manualYieldActive || auto.lastError != null ||
             auto.pauseReason == PauseReason.MULTI_HFP_CONFLICT ||
             auto.pauseReason == PauseReason.UNEXPECTED_DND_SIDE_EFFECT
@@ -113,7 +117,7 @@ fun DashboardScreen(
                                     "Управление уступлено пользователю: профиль или DND изменены вручную."
 
                                 auto.pauseReason == PauseReason.MULTI_HFP_CONFLICT ->
-                                    "Подключено другое HFP-устройство (TicWatch/гарнитура): приглушение на паузе."
+                                    "Подключено ещё одно HFP-устройство (гарнитура/вторые часы): приглушение на паузе."
 
                                 else -> "Автоматизация на паузе (${auto.pauseReason.name})."
                             },
@@ -150,7 +154,8 @@ fun DashboardScreen(
                         "Диагностическое наблюдение: автомат решений работает, но звук телефона не меняется."
 
                     OperationMode.ACTIVE ->
-                        "Рабочий режим: переводит телефон в штатный «Без звука», когда OnePlus Watch 4 надеты и HFP готов."
+                        "Рабочий режим: переводит телефон в штатный «Без звука», когда выбранные часы " +
+                            "надеты и готовы принимать звонки по HFP."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -223,10 +228,8 @@ fun DashboardScreen(
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
                     )
                 }
-                if (settings.boundNodeId == null) {
-                    TextButton(onClick = onOpenPairingTab) {
-                        Text("Привязать")
-                    }
+                TextButton(onClick = onOpenPairingTab) {
+                    Text(if (settings.boundWatches.isEmpty()) "Привязать" else "Часы (${settings.boundWatches.size})")
                 }
             }
 
@@ -234,14 +237,18 @@ fun DashboardScreen(
 
             OneUIInnerContainer {
                 MetricRow(
-                    label = "Часы (Data Layer)",
-                    value = settings.boundNodeName ?: "Не выбраны"
+                    label = "Активные часы",
+                    value = when {
+                        activeWatch != null -> activeWatch.displayName
+                        settings.boundWatches.isEmpty() -> "Не привязаны"
+                        else -> "Ожидание (привязано: ${settings.boundWatches.size})"
+                    }
                 )
                 MetricRow(
                     label = "Транспорт узла",
                     value = when {
-                        settings.boundNodeId == null -> "—"
-                        uiState.boundNodeNearby -> "Bluetooth рядом (Nearby)"
+                        settings.boundWatches.isEmpty() -> "—"
+                        activeNearby -> "Bluetooth рядом (Nearby)"
                         else -> "Нет рядом / только облако"
                     }
                 )
@@ -267,11 +274,15 @@ fun DashboardScreen(
                 )
                 MetricRow(
                     label = "HFP-устройство",
-                    value = buildString {
-                        append(settings.boundHfpName ?: "Не выбрано")
-                        if (settings.boundHfpAddress != null) {
-                            append(if (auto.hfpAvailable) " · Подключено" else " · Недоступно")
+                    value = when {
+                        activeWatch != null -> {
+                            val name = activeWatch.hfpDisplayName.ifBlank { activeWatch.displayName }
+                            if (auto.hfpAvailable) "$name · Подключено" else "$name · Недоступно"
                         }
+
+                        hasBoundWatchWithHfp -> if (auto.hfpAvailable) "Готово" else "Нет подключения"
+
+                        else -> "Не выбрано"
                     }
                 )
                 if (auto.otherHfpDevicesCount > 0) {
@@ -380,7 +391,7 @@ fun DashboardScreen(
             ) {
                 FilledTonalButton(
                     onClick = onManualPing,
-                    enabled = settings.boundNodeId != null,
+                    enabled = settings.boundWatches.isNotEmpty(),
                     shape = ButtonShape,
                     modifier = Modifier.weight(1f)
                 ) {
@@ -426,10 +437,9 @@ fun DashboardScreen(
     if (showActiveGateDialog) {
         val missing = buildList {
             if (!uiState.bluetoothPermissionGranted) add("• Разрешение Bluetooth (BLUETOOTH_CONNECT)")
-            if (settings.boundNodeId.isNullOrBlank()) add("• Привязка узла часов (Data Layer + код)")
-            if (settings.boundHfpAddress.isNullOrBlank()) add("• Выбор HFP-устройства OnePlus Watch 4")
-            if (!settings.ohealthConfirmed) {
-                add("• Подтверждение, что в OHealth выключено приглушение рингтона звонков")
+            if (!hasBoundWatchWithHfp) add("• Привязка хотя бы одних часов (Data Layer + Bluetooth HFP)")
+            if (settings.hasAnyOnePlusWatch && !settings.ohealthConfirmed) {
+                add("• Подтверждение, что в OHealth выключено приглушение рингтона для OnePlus Watch")
             }
             if (!settings.testCallConfirmed) add("• Отметка о пройденном контрольном звонке")
         }
@@ -440,7 +450,7 @@ fun DashboardScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = "Для безопасного переключения звука выполните обязательные пункты на вкладке «Часы»:",
+                        text = "Для безопасного переключения звука выполните пункты на вкладке «Часы»:",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     missing.forEach { item ->
@@ -497,10 +507,10 @@ private fun formatPauseReason(reason: PauseReason): String = when (reason) {
     PauseReason.MODE_OFF -> "Выключено"
     PauseReason.OBSERVATION_ONLY -> "Режим наблюдения (без изменения звука)"
     PauseReason.MISSING_PERMISSIONS -> "Нет нужных разрешений"
-    PauseReason.WATCH_NOT_BOUND -> "Часы не привязаны"
-    PauseReason.OHEALTH_UNCONFIRMED -> "Не подтверждена настройка OHealth"
+    PauseReason.WATCH_NOT_BOUND -> "Часы или HFP не привязаны"
+    PauseReason.OHEALTH_UNCONFIRMED -> "Не подтверждена настройка OHealth (OnePlus)"
     PauseReason.TEST_CALL_UNCONFIRMED -> "Не отмечен контрольный звонок"
-    PauseReason.HFP_UNAVAILABLE -> "HFP выбранных часов недоступен"
+    PauseReason.HFP_UNAVAILABLE -> "HFP активных часов недоступен"
     PauseReason.MULTI_HFP_CONFLICT -> "Пауза: подключено второе HFP-устройство"
     PauseReason.WATCH_OFF_WRIST -> "Часы сняты с руки"
     PauseReason.WATCH_UNKNOWN -> "Состояние датчика неизвестно"

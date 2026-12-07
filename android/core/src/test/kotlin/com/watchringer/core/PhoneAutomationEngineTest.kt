@@ -10,21 +10,36 @@ import org.junit.Test
 class PhoneAutomationEngineTest {
     private var nonceCounter = 0
 
+    private val onePlusWatch = BoundWatchProfile(
+        nodeId = "oneplus-node",
+        displayName = "OnePlus Watch 4",
+        hfpKey = "AA:11:22:33:44:01",
+        hfpDisplayName = "OnePlus Watch 4",
+        isOnePlusOHealth = true
+    )
+
+    private val ticWatch = BoundWatchProfile(
+        nodeId = "ticwatch-node",
+        displayName = "TicWatch Pro 5",
+        hfpKey = "AA:11:22:33:44:02",
+        hfpDisplayName = "TicWatch Pro 5",
+        isOnePlusOHealth = false
+    )
+
     private fun newEngine(): PhoneAutomationEngine = PhoneAutomationEngine(
         nonceProvider = { "nonce-${++nonceCounter}" }
     )
 
     private fun activeConfig(
         mode: OperationMode = OperationMode.ACTIVE,
-        nodeId: String = "oneplus-node",
-        hfpKey: String = "oneplus-hfp",
+        watches: List<BoundWatchProfile> = listOf(onePlusWatch),
+        ohealthConfirmed: Boolean = true,
         pauseOnMultiHfp: Boolean = true
     ) = AutomationConfig(
         mode = mode,
-        boundNodeId = nodeId,
-        boundHfpKey = hfpKey,
+        boundWatches = watches,
         permissionsReady = true,
-        ohealthConfirmed = true,
+        ohealthConfirmed = ohealthConfirmed,
         testCallConfirmed = true,
         pauseOnMultiHfp = pauseOnMultiHfp,
         refreshIntervalMs = 8_000L,
@@ -32,29 +47,43 @@ class PhoneAutomationEngineTest {
         challengeTimeoutMs = 4_000L
     )
 
-    private fun confirmWornAndMute(engine: PhoneAutomationEngine, startMs: Long = 1_000L): Long {
-        engine.process(EngineEvent.ConfigChanged(startMs, startMs, activeConfig()))
-        engine.process(EngineEvent.HfpStateChanged(startMs + 10, startMs + 10, hfpAvailable = true))
+    private fun confirmWornAndMute(
+        engine: PhoneAutomationEngine,
+        watch: BoundWatchProfile = onePlusWatch,
+        watches: List<BoundWatchProfile> = listOf(onePlusWatch),
+        ohealthConfirmed: Boolean = true,
+        startMs: Long = 1_000L,
+        sessionId: String = "s1"
+    ): Long {
+        engine.process(
+            EngineEvent.ConfigChanged(
+                startMs,
+                startMs,
+                activeConfig(watches = watches, ohealthConfirmed = ohealthConfirmed)
+            )
+        )
+        engine.process(EngineEvent.HfpStateChanged(startMs + 10, startMs + 10, connectedHfpKeys = setOf(watch.hfpKey)))
 
         val r1 = engine.process(
             EngineEvent.IncomingWearEvent(
                 nowElapsedMs = startMs + 20,
                 nowEpochMs = startMs + 20,
-                sourceNodeId = "oneplus-node",
-                message = WearEventMessage(sessionId = "s1", seq = 1L, state = WearState.WORN)
+                sourceNodeId = watch.nodeId,
+                message = WearEventMessage(sessionId = sessionId, seq = 1L, state = WearState.WORN)
             )
         )
         val challenge = r1.effects.filterIsInstance<EngineEffect.SendChallengeRequest>().single()
+        assertEquals(watch.nodeId, challenge.targetNodeId)
         assertTrue(r1.effects.filterIsInstance<EngineEffect.ApplyRingerMute>().isEmpty())
 
         val r2 = engine.process(
             EngineEvent.IncomingChallengeResponse(
                 nowElapsedMs = startMs + 120,
                 nowEpochMs = startMs + 120,
-                sourceNodeId = "oneplus-node",
+                sourceNodeId = watch.nodeId,
                 message = ChallengeResponseMessage(
                     nonce = challenge.request.nonce,
-                    sessionId = "s1",
+                    sessionId = sessionId,
                     seq = 1L,
                     state = WearState.WORN
                 )
@@ -80,6 +109,7 @@ class PhoneAutomationEngineTest {
             )
         )
         assertTrue(r3.state.isOwnedMuted)
+        assertEquals(watch.nodeId, r3.state.activeWatchNodeId)
         return startMs + 150
     }
 
@@ -92,7 +122,7 @@ class PhoneAutomationEngineTest {
             EngineEvent.IncomingWearEvent(
                 nowElapsedMs = t + 500,
                 nowEpochMs = t + 500,
-                sourceNodeId = "oneplus-node",
+                sourceNodeId = onePlusWatch.nodeId,
                 message = WearEventMessage(sessionId = "s1", seq = 2L, state = WearState.OFF_WRIST)
             )
         )
@@ -122,14 +152,14 @@ class PhoneAutomationEngineTest {
     @Test
     fun rejectsUnboundOrSpoofedNode() {
         val engine = newEngine()
-        engine.process(EngineEvent.ConfigChanged(100, 100, activeConfig(nodeId = "oneplus-node")))
-        engine.process(EngineEvent.HfpStateChanged(110, 110, hfpAvailable = true))
+        engine.process(EngineEvent.ConfigChanged(100, 100, activeConfig(watches = listOf(onePlusWatch))))
+        engine.process(EngineEvent.HfpStateChanged(110, 110, connectedHfpKeys = setOf(onePlusWatch.hfpKey)))
 
         val res = engine.process(
             EngineEvent.IncomingWearEvent(
                 nowElapsedMs = 120,
                 nowEpochMs = 120,
-                sourceNodeId = "ticwatch-node",
+                sourceNodeId = "unknown-watch",
                 message = WearEventMessage(sessionId = "s1", seq = 1L, state = WearState.WORN)
             )
         )
@@ -142,23 +172,22 @@ class PhoneAutomationEngineTest {
     fun rejectsDelayedOrWrongNonceChallengeResponse() {
         val engine = newEngine()
         engine.process(EngineEvent.ConfigChanged(100, 100, activeConfig()))
-        engine.process(EngineEvent.HfpStateChanged(110, 110, hfpAvailable = true))
+        engine.process(EngineEvent.HfpStateChanged(110, 110, connectedHfpKeys = setOf(onePlusWatch.hfpKey)))
         val r1 = engine.process(
             EngineEvent.IncomingWearEvent(
                 nowElapsedMs = 1_000,
                 nowEpochMs = 1_000,
-                sourceNodeId = "oneplus-node",
+                sourceNodeId = onePlusWatch.nodeId,
                 message = WearEventMessage(sessionId = "s1", seq = 1L, state = WearState.WORN)
             )
         )
         val challenge = r1.effects.filterIsInstance<EngineEffect.SendChallengeRequest>().single()
 
-        // Wrong nonce rejected
         val wrong = engine.process(
             EngineEvent.IncomingChallengeResponse(
                 nowElapsedMs = 1_200,
                 nowEpochMs = 1_200,
-                sourceNodeId = "oneplus-node",
+                sourceNodeId = onePlusWatch.nodeId,
                 message = ChallengeResponseMessage(
                     nonce = "wrong-nonce",
                     sessionId = "s1",
@@ -169,12 +198,11 @@ class PhoneAutomationEngineTest {
         )
         assertTrue(wrong.effects.filterIsInstance<EngineEffect.ApplyRingerMute>().isEmpty())
 
-        // Delayed past 4000ms challenge timeout rejected
         val late = engine.process(
             EngineEvent.IncomingChallengeResponse(
                 nowElapsedMs = 5_500,
                 nowEpochMs = 5_500,
-                sourceNodeId = "oneplus-node",
+                sourceNodeId = onePlusWatch.nodeId,
                 message = ChallengeResponseMessage(
                     nonce = challenge.request.nonce,
                     sessionId = "s1",
@@ -191,7 +219,6 @@ class PhoneAutomationEngineTest {
         val engine = newEngine()
         val t = confirmWornAndMute(engine, startMs = 1_000L)
 
-        // At 1_120 + 20_000 = 21_120 freshness expires
         val expired = engine.process(EngineEvent.TimerTick(nowElapsedMs = 21_200L, nowEpochMs = 21_200L))
         assertEquals(FreshnessStatus.EXPIRED, expired.state.freshnessStatus)
         assertEquals(1, expired.effects.filterIsInstance<EngineEffect.RestoreRinger>().size)
@@ -203,13 +230,18 @@ class PhoneAutomationEngineTest {
         val engine = newEngine()
         val t = confirmWornAndMute(engine)
 
-        val hfpLost = engine.process(EngineEvent.HfpStateChanged(t + 100, t + 100, hfpAvailable = false))
+        val hfpLost = engine.process(EngineEvent.HfpStateChanged(t + 100, t + 100, connectedHfpKeys = emptySet()))
         assertEquals(1, hfpLost.effects.filterIsInstance<EngineEffect.RestoreRinger>().size)
 
         val engine2 = newEngine()
         val t2 = confirmWornAndMute(engine2)
         val multi = engine2.process(
-            EngineEvent.HfpStateChanged(t2 + 100, t2 + 100, hfpAvailable = true, otherHfpDevicesCount = 1)
+            EngineEvent.HfpStateChanged(
+                t2 + 100,
+                t2 + 100,
+                connectedHfpKeys = setOf(onePlusWatch.hfpKey),
+                otherUntrustedHfpCount = 1
+            )
         )
         assertEquals(1, multi.effects.filterIsInstance<EngineEffect.RestoreRinger>().size)
     }
@@ -235,7 +267,6 @@ class PhoneAutomationEngineTest {
         assertNull(yielded.state.ownership)
         assertTrue(yielded.effects.any { it is EngineEffect.ClearJournal })
 
-        // Subsequent timer tick / fresh WORN in same session must NOT re-mute
         val tick = engine.process(EngineEvent.TimerTick(t + 9_000, t + 9_000))
         assertTrue(tick.effects.filterIsInstance<EngineEffect.ApplyRingerMute>().isEmpty())
     }
@@ -249,18 +280,16 @@ class PhoneAutomationEngineTest {
         val restore = stopRes.effects.filterIsInstance<EngineEffect.RestoreRinger>().single()
         assertTrue(stopRes.effects.none { it is EngineEffect.StopForegroundService })
 
-        // Incoming WORN while stopping must be ignored
         val raceWorn = engine.process(
             EngineEvent.IncomingWearEvent(
                 nowElapsedMs = t + 110,
                 nowEpochMs = t + 110,
-                sourceNodeId = "oneplus-node",
+                sourceNodeId = onePlusWatch.nodeId,
                 message = WearEventMessage(sessionId = "s2", seq = 1L, state = WearState.WORN)
             )
         )
         assertTrue(raceWorn.effects.filterIsInstance<EngineEffect.ApplyRingerMute>().isEmpty())
 
-        // After restore confirms, foreground service is stopped
         val finished = engine.process(
             EngineEvent.AudioOperationResult(
                 nowElapsedMs = t + 150,
@@ -284,7 +313,7 @@ class PhoneAutomationEngineTest {
     fun alreadyVibrateOrUserDndDoesNotClaimOwnership() {
         val engine = newEngine()
         engine.process(EngineEvent.ConfigChanged(100, 100, activeConfig()))
-        engine.process(EngineEvent.HfpStateChanged(110, 110, hfpAvailable = true))
+        engine.process(EngineEvent.HfpStateChanged(110, 110, connectedHfpKeys = setOf(onePlusWatch.hfpKey)))
         engine.process(
             EngineEvent.SystemRingerChanged(
                 115,
@@ -296,7 +325,7 @@ class PhoneAutomationEngineTest {
             EngineEvent.IncomingWearEvent(
                 120,
                 120,
-                "oneplus-node",
+                onePlusWatch.nodeId,
                 WearEventMessage(sessionId = "s1", seq = 1L, state = WearState.WORN)
             )
         )
@@ -305,7 +334,7 @@ class PhoneAutomationEngineTest {
             EngineEvent.IncomingChallengeResponse(
                 150,
                 150,
-                "oneplus-node",
+                onePlusWatch.nodeId,
                 ChallengeResponseMessage(nonce = ch.request.nonce, sessionId = "s1", seq = 1L, state = WearState.WORN)
             )
         )
@@ -318,12 +347,12 @@ class PhoneAutomationEngineTest {
     fun observationModeNeverMutatesAudio() {
         val engine = newEngine()
         engine.process(EngineEvent.ConfigChanged(100, 100, activeConfig(mode = OperationMode.OBSERVATION)))
-        engine.process(EngineEvent.HfpStateChanged(110, 110, hfpAvailable = true))
+        engine.process(EngineEvent.HfpStateChanged(110, 110, connectedHfpKeys = setOf(onePlusWatch.hfpKey)))
         val r1 = engine.process(
             EngineEvent.IncomingWearEvent(
                 120,
                 120,
-                "oneplus-node",
+                onePlusWatch.nodeId,
                 WearEventMessage(sessionId = "s1", seq = 1L, state = WearState.WORN)
             )
         )
@@ -332,7 +361,7 @@ class PhoneAutomationEngineTest {
             EngineEvent.IncomingChallengeResponse(
                 150,
                 150,
-                "oneplus-node",
+                onePlusWatch.nodeId,
                 ChallengeResponseMessage(nonce = ch.request.nonce, sessionId = "s1", seq = 1L, state = WearState.WORN)
             )
         )
@@ -345,12 +374,12 @@ class PhoneAutomationEngineTest {
     fun unexpectedDndSideEffectAbortsAndRestores() {
         val engine = newEngine()
         engine.process(EngineEvent.ConfigChanged(100, 100, activeConfig()))
-        engine.process(EngineEvent.HfpStateChanged(110, 110, hfpAvailable = true))
+        engine.process(EngineEvent.HfpStateChanged(110, 110, connectedHfpKeys = setOf(onePlusWatch.hfpKey)))
         val r1 = engine.process(
             EngineEvent.IncomingWearEvent(
                 120,
                 120,
-                "oneplus-node",
+                onePlusWatch.nodeId,
                 WearEventMessage(sessionId = "s1", seq = 1L, state = WearState.WORN)
             )
         )
@@ -359,7 +388,7 @@ class PhoneAutomationEngineTest {
             EngineEvent.IncomingChallengeResponse(
                 150,
                 150,
-                "oneplus-node",
+                onePlusWatch.nodeId,
                 ChallengeResponseMessage(nonce = ch.request.nonce, sessionId = "s1", seq = 1L, state = WearState.WORN)
             )
         )
@@ -412,5 +441,131 @@ class PhoneAutomationEngineTest {
         val restore = res.effects.filterIsInstance<EngineEffect.RestoreRinger>().single()
         assertEquals(RingerProfile.NORMAL, restore.targetProfile)
         assertEquals(7, restore.targetRingVolume)
+    }
+
+    @Test
+    fun switchesBetweenTwoTrustedWatchesAfterFirstIsRemoved() {
+        val engine = newEngine()
+        val both = listOf(onePlusWatch, ticWatch)
+        val t1 = confirmWornAndMute(engine, watch = onePlusWatch, watches = both, startMs = 1_000L, sessionId = "op-1")
+
+        // Take off OnePlus Watch 4 -> restores audio
+        val off = engine.process(
+            EngineEvent.IncomingWearEvent(
+                t1 + 200,
+                t1 + 200,
+                onePlusWatch.nodeId,
+                WearEventMessage(sessionId = "op-1", seq = 2L, state = WearState.OFF_WRIST)
+            )
+        )
+        val restore = off.effects.filterIsInstance<EngineEffect.RestoreRinger>().single()
+        engine.process(
+            EngineEvent.AudioOperationResult(
+                t1 + 230,
+                t1 + 230,
+                restore.generation,
+                AudioOpKind.RESTORE,
+                applied = true,
+                postSnapshot = SystemAudioSnapshot(
+                    RingerProfile.NORMAL,
+                    5,
+                    dndActive = false,
+                    dndPolicyAccessGranted = true
+                )
+            )
+        )
+
+        // Put on TicWatch Pro 5 (now only TicWatch HFP connected) -> fresh challenge -> mutes
+        val t2 = confirmWornAndMute(engine, watch = ticWatch, watches = both, startMs = t1 + 500, sessionId = "tw-1")
+        assertEquals(ticWatch.nodeId, engine.state.activeWatchNodeId)
+        assertTrue(engine.state.isOwnedMuted)
+        assertTrue(t2 > t1)
+    }
+
+    @Test
+    fun secondTrustedWatchCannotHijackWhileFirstOwnsAudio() {
+        val engine = newEngine()
+        val both = listOf(onePlusWatch, ticWatch)
+        val t1 = confirmWornAndMute(engine, watch = onePlusWatch, watches = both)
+
+        val hijackAttempt = engine.process(
+            EngineEvent.IncomingWearEvent(
+                t1 + 100,
+                t1 + 100,
+                ticWatch.nodeId,
+                WearEventMessage(sessionId = "tw-1", seq = 1L, state = WearState.WORN)
+            )
+        )
+        assertEquals(onePlusWatch.nodeId, hijackAttempt.state.activeWatchNodeId)
+        assertTrue(hijackAttempt.effects.filterIsInstance<EngineEffect.SendChallengeRequest>().isEmpty())
+    }
+
+    @Test
+    fun ohealthGateAppliesOnlyToOnePlusWatchAndNotTicWatch() {
+        val engine = newEngine()
+        val both = listOf(onePlusWatch, ticWatch)
+
+        // OnePlus Watch 4 blocked when ohealthConfirmed = false
+        engine.process(EngineEvent.ConfigChanged(100, 100, activeConfig(watches = both, ohealthConfirmed = false)))
+        engine.process(EngineEvent.HfpStateChanged(110, 110, connectedHfpKeys = setOf(onePlusWatch.hfpKey)))
+        val r1 = engine.process(
+            EngineEvent.IncomingWearEvent(
+                120,
+                120,
+                onePlusWatch.nodeId,
+                WearEventMessage(sessionId = "op-1", seq = 1L, state = WearState.WORN)
+            )
+        )
+        val ch1 = r1.effects.filterIsInstance<EngineEffect.SendChallengeRequest>().single()
+        val r2 = engine.process(
+            EngineEvent.IncomingChallengeResponse(
+                150,
+                150,
+                onePlusWatch.nodeId,
+                ChallengeResponseMessage(
+                    nonce = ch1.request.nonce,
+                    sessionId = "op-1",
+                    seq = 1L,
+                    state = WearState.WORN
+                )
+            )
+        )
+        assertEquals(PauseReason.OHEALTH_UNCONFIRMED, r2.state.pauseReason)
+        assertTrue(r2.effects.filterIsInstance<EngineEffect.ApplyRingerMute>().isEmpty())
+
+        // TicWatch Pro 5 works cleanly even with ohealthConfirmed = false
+        val engine2 = newEngine()
+        confirmWornAndMute(engine2, watch = ticWatch, watches = both, ohealthConfirmed = false)
+        assertTrue(engine2.state.isOwnedMuted)
+    }
+
+    @Test
+    fun untrustedWatchIsStillRejectedWithMultipleBoundWatches() {
+        val engine = newEngine()
+        engine.process(EngineEvent.ConfigChanged(100, 100, activeConfig(watches = listOf(onePlusWatch, ticWatch))))
+        engine.process(EngineEvent.HfpStateChanged(110, 110, connectedHfpKeys = setOf(ticWatch.hfpKey)))
+
+        val res = engine.process(
+            EngineEvent.IncomingWearEvent(
+                120,
+                120,
+                "stranger-node",
+                WearEventMessage(sessionId = "s1", seq = 1L, state = WearState.WORN)
+            )
+        )
+        assertNull(res.state.activeWatchNodeId)
+        assertTrue(res.effects.filterIsInstance<EngineEffect.SendChallengeRequest>().isEmpty())
+    }
+
+    @Test
+    fun removingActiveWatchRestoresAudioImmediately() {
+        val engine = newEngine()
+        val t1 = confirmWornAndMute(engine, watch = onePlusWatch, watches = listOf(onePlusWatch, ticWatch))
+
+        val removed = engine.process(
+            EngineEvent.ConfigChanged(t1 + 100, t1 + 100, activeConfig(watches = listOf(ticWatch)))
+        )
+        assertNull(removed.state.activeWatchNodeId)
+        assertEquals(1, removed.effects.filterIsInstance<EngineEffect.RestoreRinger>().size)
     }
 }

@@ -63,7 +63,7 @@ fun SettingsScreen(
 
             PermissionItem(
                 title = "Bluetooth (BLUETOOTH_CONNECT)",
-                subtitle = "Проверка профиля HFP для OnePlus Watch 4",
+                subtitle = "Проверка профиля HFP для привязанных часов Wear OS",
                 granted = uiState.bluetoothPermissionGranted,
                 actionLabel = "Выдать",
                 onAction = onRequestBluetoothPermission
@@ -137,7 +137,7 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text(
-                        text = "Пауза при другой HFP-гарнитуре / TicWatch",
+                        text = "Пауза при другой HFP-гарнитуре / вторых часах",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                     )
                     Text(

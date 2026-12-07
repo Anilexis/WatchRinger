@@ -1,6 +1,7 @@
 package com.watchringer.wear
 
 import android.Manifest
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -26,7 +27,7 @@ class MainActivity : ComponentActivity() {
                 WatchMainScreen(
                     uiState = uiState,
                     onToggleMonitoring = { enabled ->
-                        if (enabled) {
+                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         }
                         app.coordinator.setMonitoringEnabled(enabled)

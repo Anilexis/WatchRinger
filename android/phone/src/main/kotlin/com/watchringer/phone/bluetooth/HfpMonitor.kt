@@ -22,13 +22,13 @@ data class BondedHfpDevice(val address: String, val displayName: String, val isH
 data class HfpSnapshot(
     val bluetoothEnabled: Boolean = false,
     val proxyConnected: Boolean = false,
-    val selectedDeviceConnected: Boolean = false,
-    val otherConnectedCount: Int = 0,
+    val connectedAddresses: Set<String> = emptySet(),
+    val untrustedConnectedCount: Int = 0,
     val bondedDevices: List<BondedHfpDevice> = emptyList()
 )
 
 /**
- * Monitors public BluetoothProfile.HEADSET (HFP) state for the user-selected OnePlus Watch 4.
+ * Monitors public BluetoothProfile.HEADSET (HFP) state across all bound trusted watches.
  * Never exports raw MAC addresses to logs.
  */
 class HfpMonitor(private val context: Context, private val onSnapshotChanged: (HfpSnapshot) -> Unit) {
@@ -39,7 +39,7 @@ class HfpMonitor(private val context: Context, private val onSnapshotChanged: (H
     private var headsetProxy: BluetoothHeadset? = null
 
     @Volatile
-    private var selectedAddress: String? = null
+    private var boundAddressesUpper: Set<String> = emptySet()
 
     @Volatile
     private var started = false
@@ -74,8 +74,8 @@ class HfpMonitor(private val context: Context, private val onSnapshotChanged: (H
         Manifest.permission.BLUETOOTH_CONNECT
     ) == PackageManager.PERMISSION_GRANTED
 
-    fun start(boundHfpAddress: String?) {
-        selectedAddress = boundHfpAddress
+    fun start(boundHfpAddresses: Set<String>) {
+        boundAddressesUpper = boundHfpAddresses.filter { it.isNotBlank() }.map { it.uppercase() }.toSet()
         if (!started) {
             started = true
             val filter = IntentFilter().apply {
@@ -88,8 +88,8 @@ class HfpMonitor(private val context: Context, private val onSnapshotChanged: (H
         refresh()
     }
 
-    fun updateSelectedAddress(address: String?) {
-        selectedAddress = address
+    fun updateBoundAddresses(addresses: Set<String>) {
+        boundAddressesUpper = addresses.filter { it.isNotBlank() }.map { it.uppercase() }.toSet()
         refresh()
     }
 
@@ -110,8 +110,8 @@ class HfpMonitor(private val context: Context, private val onSnapshotChanged: (H
             val snap = HfpSnapshot(
                 bluetoothEnabled = btAdapter?.isEnabled == true,
                 proxyConnected = false,
-                selectedDeviceConnected = false,
-                otherConnectedCount = 0,
+                connectedAddresses = emptySet(),
+                untrustedConnectedCount = 0,
                 bondedDevices = emptyList()
             )
             onSnapshotChanged(snap)
@@ -123,16 +123,17 @@ class HfpMonitor(private val context: Context, private val onSnapshotChanged: (H
         val connectedDevices: List<BluetoothDevice> = runCatching {
             proxy?.connectedDevices ?: emptyList()
         }.getOrDefault(emptyList())
-        val connectedAddrs = connectedDevices.map { it.address }.toSet()
+        val connectedUpper = connectedDevices.map { it.address.uppercase() }.toSet()
 
         val bonded = runCatching {
             btAdapter.bondedDevices.orEmpty().map { dev ->
+                val addrUpper = dev.address.uppercase()
                 val isConn = if (proxy != null) {
                     runCatching {
                         proxy.getConnectionState(dev) == BluetoothProfile.STATE_CONNECTED
-                    }.getOrDefault(dev.address in connectedAddrs)
+                    }.getOrDefault(addrUpper in connectedUpper)
                 } else {
-                    dev.address in connectedAddrs
+                    addrUpper in connectedUpper
                 }
                 BondedHfpDevice(
                     address = dev.address,
@@ -142,19 +143,15 @@ class HfpMonitor(private val context: Context, private val onSnapshotChanged: (H
             }.sortedWith(compareByDescending<BondedHfpDevice> { it.isHfpConnected }.thenBy { it.displayName })
         }.getOrDefault(emptyList())
 
-        val selected = selectedAddress
-        val selectedConnected = selected != null && bonded.any {
-            it.address.equals(selected, ignoreCase = true) && it.isHfpConnected
-        }
-        val othersCount = connectedAddrs.count { addr ->
-            selected == null || !addr.equals(selected, ignoreCase = true)
-        }
+        val allConnectedUpper = (connectedUpper + bonded.filter { it.isHfpConnected }.map { it.address.uppercase() })
+        val trustedBound = boundAddressesUpper
+        val untrustedCount = allConnectedUpper.count { it !in trustedBound }
 
         val snap = HfpSnapshot(
             bluetoothEnabled = true,
             proxyConnected = proxy != null,
-            selectedDeviceConnected = selectedConnected,
-            otherConnectedCount = othersCount,
+            connectedAddresses = allConnectedUpper,
+            untrustedConnectedCount = untrustedCount,
             bondedDevices = bonded
         )
         onSnapshotChanged(snap)

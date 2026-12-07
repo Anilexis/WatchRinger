@@ -9,8 +9,8 @@
 
 - `/home/dev/projects/WATCH/android/` — изолированный Kotlin/Gradle-проект:
   - `:core` — общий протокол, состояния ношения, автомат решений и unit-тесты (JVM).
-  - `:phone` — Android-приложение для телефона (`applicationId = com.watchringer.app`, `targetSdk = 37`).
-  - `:wear` — Wear OS приложение для часов (`applicationId = com.watchringer.app`, `targetSdk = 36`).
+  - `:phone` — Android-приложение для телефона (`applicationId = com.watchringer.app`, `minSdk = 34`, `targetSdk = 37`, поддержка списка из нескольких доверенных часов Wear OS).
+  - `:wear` — Wear OS приложение для часов (`applicationId = com.watchringer.app`, `minSdk = 30`, `targetSdk = 36` — совместимо с Wear OS 3.5 / 4 на TicWatch Pro 5 и Wear OS 6 на OnePlus Watch 4).
 - `/home/dev/projects/WATCH/docs/` — материалы диагностики (`support.md`) и протоколы испытаний.
 - `/home/dev/projects/WATCH/scripts/` — скрипты проверки окружения и собранных APK.
 

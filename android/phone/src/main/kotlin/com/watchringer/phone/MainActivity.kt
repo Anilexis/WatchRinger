@@ -142,8 +142,13 @@ private fun WatchRingerMainScreen(
     val isRunning = uiState.settings.mode != OperationMode.OFF
     val subtitle = when (uiState.settings.mode) {
         OperationMode.OFF -> "Автоматизация выключена"
+
         OperationMode.OBSERVATION -> "Режим наблюдения (диагностика)"
-        OperationMode.ACTIVE -> "Рабочий режим · One UI 9"
+
+        OperationMode.ACTIVE -> {
+            val activeName = uiState.automation.activeWatch?.displayName
+            if (activeName != null) "Рабочий режим · $activeName" else "Рабочий режим"
+        }
     }
 
     Scaffold(
@@ -216,8 +221,10 @@ private fun WatchRingerMainScreen(
                     onStartPairNode = coordinator::startPairVerification,
                     onCancelPair = coordinator::cancelPairVerification,
                     onRefreshHfp = coordinator::refreshHfp,
-                    onSelectHfpDevice = coordinator::bindHfpDevice,
-                    onClearBinding = coordinator::clearWatchBinding,
+                    onBindHfpToWatch = coordinator::bindHfpToWatch,
+                    onToggleOnePlusOHealth = coordinator::setWatchOnePlusOHealth,
+                    onRemoveWatch = coordinator::removeBoundWatch,
+                    onClearAllBindings = coordinator::clearAllWatchBindings,
                     onOhealthConfirmedChange = coordinator::setOhealthConfirmed,
                     onTestCallConfirmedChange = coordinator::setTestCallConfirmed
                 )

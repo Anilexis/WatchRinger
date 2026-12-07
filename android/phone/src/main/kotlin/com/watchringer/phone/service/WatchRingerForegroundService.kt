@@ -92,10 +92,11 @@ class WatchRingerForegroundService : Service() {
             OperationMode.OBSERVATION -> "Режим наблюдения"
             OperationMode.OFF -> "Остановка…"
         }
+        val watchName = ui.automation.activeWatch?.displayName ?: "Часы"
         val watchLabel = when (ui.automation.watchState) {
-            WearState.WORN -> "Часы надеты"
-            WearState.OFF_WRIST -> "Часы сняты"
-            WearState.UNKNOWN -> "Часы: неизвестно"
+            WearState.WORN -> "$watchName: Надеты"
+            WearState.OFF_WRIST -> "$watchName: Сняты"
+            WearState.UNKNOWN -> "$watchName: неизвестно"
         }
         val hfpLabel = if (ui.automation.hfpAvailable) "HFP готов" else "HFP нет"
         val audioLabel = if (ui.automation.isOwnedMuted) {

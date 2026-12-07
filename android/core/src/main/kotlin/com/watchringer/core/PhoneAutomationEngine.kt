@@ -39,10 +39,17 @@ enum class AudioOpKind {
     RESTORE
 }
 
+data class BoundWatchProfile(
+    val nodeId: String,
+    val displayName: String,
+    val hfpKey: String,
+    val hfpDisplayName: String = "",
+    val isOnePlusOHealth: Boolean = false
+)
+
 data class AutomationConfig(
     val mode: OperationMode = OperationMode.OFF,
-    val boundNodeId: String? = null,
-    val boundHfpKey: String? = null,
+    val boundWatches: List<BoundWatchProfile> = emptyList(),
     val permissionsReady: Boolean = false,
     val ohealthConfirmed: Boolean = false,
     val testCallConfirmed: Boolean = false,
@@ -50,14 +57,21 @@ data class AutomationConfig(
     val refreshIntervalMs: Long = ProtocolConstants.DEFAULT_REFRESH_INTERVAL_MS,
     val freshnessTimeoutMs: Long = ProtocolConstants.DEFAULT_FRESHNESS_TIMEOUT_MS,
     val challengeTimeoutMs: Long = ProtocolConstants.DEFAULT_CHALLENGE_TIMEOUT_MS
-)
+) {
+    fun findWatchByNode(nodeId: String?): BoundWatchProfile? =
+        if (nodeId.isNullOrBlank()) null else boundWatches.firstOrNull { it.nodeId == nodeId }
+
+    val hasAnyOnePlusWatch: Boolean
+        get() = boundWatches.any { it.isOnePlusOHealth }
+}
 
 data class InFlightAudioOp(val generation: Long, val kind: AudioOpKind, val dndWasActiveBefore: Boolean)
 
 data class AutomationState(
     val config: AutomationConfig = AutomationConfig(),
-    val hfpAvailable: Boolean = false,
-    val otherHfpDevicesCount: Int = 0,
+    val activeWatchNodeId: String? = null,
+    val connectedHfpKeys: Set<String> = emptySet(),
+    val otherUntrustedHfpCount: Int = 0,
     val watchState: WearState = WearState.UNKNOWN,
     val watchSensorAvailable: Boolean = false,
     val activeSessionId: String? = null,
@@ -84,6 +98,34 @@ data class AutomationState(
     val lastError: String? = null,
     val observationWouldMute: Boolean = false
 ) {
+    val activeWatch: BoundWatchProfile?
+        get() = config.findWatchByNode(activeWatchNodeId)
+
+    val hfpAvailable: Boolean
+        get() {
+            val active = activeWatch
+            return if (active != null) {
+                active.hfpKey.isNotBlank() &&
+                    connectedHfpKeys.any { it.equals(active.hfpKey, ignoreCase = true) }
+            } else {
+                config.boundWatches.any { watch ->
+                    watch.hfpKey.isNotBlank() &&
+                        connectedHfpKeys.any { it.equals(watch.hfpKey, ignoreCase = true) }
+                }
+            }
+        }
+
+    val otherHfpDevicesCount: Int
+        get() {
+            val activeKey = activeWatch?.hfpKey?.takeIf { it.isNotBlank() }
+            val otherBoundConnected = if (activeKey != null) {
+                connectedHfpKeys.count { !it.equals(activeKey, ignoreCase = true) }
+            } else {
+                0
+            }
+            return otherUntrustedHfpCount + otherBoundConnected
+        }
+
     val isOwnedMuted: Boolean
         get() = ownership != null && ownership.phase == OwnershipPhase.CONFIRMED_MUTE
 }
@@ -108,8 +150,8 @@ sealed interface EngineEvent {
     data class HfpStateChanged(
         override val nowElapsedMs: Long,
         override val nowEpochMs: Long,
-        val hfpAvailable: Boolean,
-        val otherHfpDevicesCount: Int = 0
+        val connectedHfpKeys: Set<String>,
+        val otherUntrustedHfpCount: Int = 0
     ) : EngineEvent
 
     data class PermissionsChanged(
@@ -141,7 +183,11 @@ sealed interface EngineEvent {
 
     data class TimerTick(override val nowElapsedMs: Long, override val nowEpochMs: Long) : EngineEvent
 
-    data class WatchDisconnected(override val nowElapsedMs: Long, override val nowEpochMs: Long) : EngineEvent
+    data class WatchDisconnected(
+        override val nowElapsedMs: Long,
+        override val nowEpochMs: Long,
+        val nodeId: String? = null
+    ) : EngineEvent
 
     data class StopAndRestoreRequested(override val nowElapsedMs: Long, override val nowEpochMs: Long) : EngineEvent
 
@@ -185,6 +231,8 @@ data class EngineStepResult(val state: AutomationState, val effects: List<Engine
 
 /**
  * Pure, deterministic, serialized decision engine for WatchRinger phone automation.
+ * Supports multiple trusted Wear OS watches (e.g. OnePlus Watch 4 + TicWatch Pro 5) without
+ * letting untrusted devices or a second watch hijack active ownership.
  * All time comparisons use phone's monotonic [EngineEvent.nowElapsedMs].
  */
 class PhoneAutomationEngine(
@@ -204,6 +252,7 @@ class PhoneAutomationEngine(
             is EngineEvent.StartupRecovery -> {
                 s = s.copy(
                     systemAudio = event.systemAudio,
+                    activeWatchNodeId = null,
                     activeSessionId = null,
                     lastSeq = -1L,
                     lastConfirmedWornElapsedMs = null,
@@ -264,13 +313,15 @@ class PhoneAutomationEngine(
             }
 
             is EngineEvent.ConfigChanged -> {
-                val nodeChanged = s.config.boundNodeId != event.config.boundNodeId
+                val activeRemoved = s.activeWatchNodeId != null &&
+                    event.config.findWatchByNode(s.activeWatchNodeId) == null
                 s = s.copy(
                     config = event.config,
                     stopInProgress = if (event.config.mode != OperationMode.OFF) false else s.stopInProgress
                 )
-                if (nodeChanged) {
+                if (activeRemoved) {
                     s = s.copy(
+                        activeWatchNodeId = null,
                         watchState = WearState.UNKNOWN,
                         activeSessionId = null,
                         lastSeq = -1L,
@@ -282,7 +333,7 @@ class PhoneAutomationEngine(
                     )
                     effects += EngineEffect.LogEvent(
                         LogCategory.CONTROLLER,
-                        "BOUND_NODE_CHANGED",
+                        "ACTIVE_WATCH_REMOVED",
                         "SESSION_RESET"
                     )
                 }
@@ -290,17 +341,18 @@ class PhoneAutomationEngine(
             }
 
             is EngineEvent.HfpStateChanged -> {
-                val changed = s.hfpAvailable != event.hfpAvailable ||
-                    s.otherHfpDevicesCount != event.otherHfpDevicesCount
+                val normalized = event.connectedHfpKeys.map { it.uppercase() }.toSet()
+                val prevHfp = s.hfpAvailable
+                val prevOthers = s.otherHfpDevicesCount
                 s = s.copy(
-                    hfpAvailable = event.hfpAvailable,
-                    otherHfpDevicesCount = event.otherHfpDevicesCount
+                    connectedHfpKeys = normalized,
+                    otherUntrustedHfpCount = event.otherUntrustedHfpCount
                 )
-                if (changed) {
+                if (prevHfp != s.hfpAvailable || prevOthers != s.otherHfpDevicesCount) {
                     effects += EngineEffect.LogEvent(
                         LogCategory.HFP,
-                        if (event.hfpAvailable) "HFP_AVAILABLE" else "HFP_UNAVAILABLE",
-                        "otherHfp=${event.otherHfpDevicesCount}"
+                        if (s.hfpAvailable) "HFP_AVAILABLE" else "HFP_UNAVAILABLE",
+                        "otherHfp=${s.otherHfpDevicesCount}"
                     )
                 }
                 s = evaluatePolicy(s, event.nowElapsedMs, event.nowEpochMs, effects)
@@ -338,19 +390,22 @@ class PhoneAutomationEngine(
             }
 
             is EngineEvent.WatchDisconnected -> {
-                s = s.copy(
-                    watchState = WearState.UNKNOWN,
-                    lastConfirmedWornElapsedMs = null,
-                    freshnessStatus = FreshnessStatus.IDLE,
-                    pendingChallengeNonce = null,
-                    pendingChallengeExpiresAtElapsedMs = null
-                )
-                effects += EngineEffect.LogEvent(
-                    LogCategory.PROTOCOL,
-                    "WATCH_DISCONNECTED",
-                    "REQUIRES_NEW_CHALLENGE"
-                )
-                s = evaluatePolicy(s, event.nowElapsedMs, event.nowEpochMs, effects)
+                if (event.nodeId == null || event.nodeId == s.activeWatchNodeId) {
+                    s = s.copy(
+                        activeWatchNodeId = null,
+                        watchState = WearState.UNKNOWN,
+                        lastConfirmedWornElapsedMs = null,
+                        freshnessStatus = FreshnessStatus.IDLE,
+                        pendingChallengeNonce = null,
+                        pendingChallengeExpiresAtElapsedMs = null
+                    )
+                    effects += EngineEffect.LogEvent(
+                        LogCategory.PROTOCOL,
+                        "WATCH_DISCONNECTED",
+                        "REQUIRES_NEW_CHALLENGE"
+                    )
+                    s = evaluatePolicy(s, event.nowElapsedMs, event.nowEpochMs, effects)
+                }
             }
 
             is EngineEvent.StopAndRestoreRequested -> {
@@ -408,8 +463,8 @@ class PhoneAutomationEngine(
         effects: MutableList<EngineEffect>
     ): AutomationState {
         var s = state
-        val boundNode = s.config.boundNodeId
-        if (boundNode == null || event.sourceNodeId != boundNode) {
+        val senderWatch = s.config.findWatchByNode(event.sourceNodeId)
+        if (senderWatch == null) {
             effects += EngineEffect.LogEvent(
                 LogCategory.PROTOCOL,
                 "WEAR_EVENT_REJECTED",
@@ -419,7 +474,34 @@ class PhoneAutomationEngine(
         }
 
         val msg = event.message
-        val isSameSession = s.activeSessionId == msg.sessionId
+        val effectiveState = if (msg.sensorAvailable) msg.state else WearState.UNKNOWN
+        val isFromActive = s.activeWatchNodeId == event.sourceNodeId
+
+        // If another bound watch is currently active & worn/owned, prevent hijack
+        if (s.activeWatchNodeId != null && !isFromActive) {
+            val activeStillHolding = s.ownership != null ||
+                (s.watchState == WearState.WORN && s.lastConfirmedWornElapsedMs != null)
+            if (activeStillHolding || effectiveState != WearState.WORN) {
+                effects += EngineEffect.LogEvent(
+                    LogCategory.PROTOCOL,
+                    "WEAR_EVENT_IGNORED",
+                    "ANOTHER_WATCH_ACTIVE"
+                )
+                return s
+            }
+            // Previous watch was idle/off-wrist/expired -> switch active watch cleanly
+            s = s.copy(
+                activeWatchNodeId = event.sourceNodeId,
+                activeSessionId = null,
+                lastSeq = -1L,
+                lastConfirmedWornElapsedMs = null,
+                pendingChallengeNonce = null,
+                pendingChallengeExpiresAtElapsedMs = null,
+                manualYieldActive = false
+            )
+        }
+
+        val isSameSession = s.activeWatchNodeId == event.sourceNodeId && s.activeSessionId == msg.sessionId
         if (isSameSession && msg.seq <= s.lastSeq) {
             effects += EngineEffect.LogEvent(
                 LogCategory.PROTOCOL,
@@ -429,17 +511,18 @@ class PhoneAutomationEngine(
             return s
         }
 
-        val effectiveState = if (msg.sensorAvailable) msg.state else WearState.UNKNOWN
-
         when (effectiveState) {
             WearState.OFF_WRIST -> {
                 s = s.copy(
+                    activeWatchNodeId = null,
                     watchState = WearState.OFF_WRIST,
                     watchSensorAvailable = msg.sensorAvailable,
                     activeSessionId = msg.sessionId,
                     lastSeq = msg.seq,
                     lastConfirmedWornElapsedMs = null,
                     freshnessStatus = FreshnessStatus.IDLE,
+                    pendingChallengeNonce = null,
+                    pendingChallengeExpiresAtElapsedMs = null,
                     manualYieldActive = false
                 )
                 effects += EngineEffect.LogEvent(
@@ -452,12 +535,15 @@ class PhoneAutomationEngine(
 
             WearState.UNKNOWN -> {
                 s = s.copy(
+                    activeWatchNodeId = null,
                     watchState = WearState.UNKNOWN,
                     watchSensorAvailable = msg.sensorAvailable,
                     activeSessionId = msg.sessionId,
                     lastSeq = msg.seq,
                     lastConfirmedWornElapsedMs = null,
-                    freshnessStatus = FreshnessStatus.IDLE
+                    freshnessStatus = FreshnessStatus.IDLE,
+                    pendingChallengeNonce = null,
+                    pendingChallengeExpiresAtElapsedMs = null
                 )
                 effects += EngineEffect.LogEvent(
                     LogCategory.SENSOR,
@@ -478,6 +564,7 @@ class PhoneAutomationEngine(
                 }
                 val sessionChanged = !isSameSession
                 s = s.copy(
+                    activeWatchNodeId = event.sourceNodeId,
                     watchState = WearState.WORN,
                     watchSensorAvailable = true,
                     activeSessionId = msg.sessionId,
@@ -490,7 +577,7 @@ class PhoneAutomationEngine(
                     if (sessionChanged) "NEW_SESSION_REQUIRES_CHALLENGE" else "seq=${msg.seq}"
                 )
                 if (s.lastConfirmedWornElapsedMs == null && s.pendingChallengeNonce == null) {
-                    s = dispatchChallenge(s, boundNode, event.nowElapsedMs, effects)
+                    s = dispatchChallenge(s, event.sourceNodeId, event.nowElapsedMs, effects)
                 }
                 return evaluatePolicy(s, event.nowElapsedMs, event.nowEpochMs, effects)
             }
@@ -503,8 +590,11 @@ class PhoneAutomationEngine(
         effects: MutableList<EngineEffect>
     ): AutomationState {
         var s = state
-        val boundNode = s.config.boundNodeId
-        if (boundNode == null || event.sourceNodeId != boundNode) {
+        val activeId = s.activeWatchNodeId
+        if (activeId == null ||
+            event.sourceNodeId != activeId ||
+            s.config.findWatchByNode(event.sourceNodeId) == null
+        ) {
             effects += EngineEffect.LogEvent(
                 LogCategory.PROTOCOL,
                 "CHALLENGE_RESP_REJECTED",
@@ -587,6 +677,7 @@ class PhoneAutomationEngine(
             )
         } else {
             s = s.copy(
+                activeWatchNodeId = null,
                 lastConfirmedWornElapsedMs = null,
                 freshnessStatus = FreshnessStatus.IDLE,
                 manualYieldActive = if (effectiveState == WearState.OFF_WRIST) false else s.manualYieldActive
@@ -678,17 +769,17 @@ class PhoneAutomationEngine(
             }
         }
 
-        val boundNode = s.config.boundNodeId
+        val targetNode = s.activeWatchNodeId
         val shouldPoll = s.config.mode != OperationMode.OFF &&
             !s.stopInProgress &&
-            boundNode != null &&
+            targetNode != null &&
             s.hfpAvailable &&
             (s.ownership != null || s.watchState == WearState.WORN || s.observationWouldMute)
 
         if (shouldPoll && s.pendingChallengeNonce == null) {
             val lastSent = s.lastChallengeSentElapsedMs
             if (lastSent == null || event.nowElapsedMs - lastSent >= s.config.refreshIntervalMs) {
-                s = dispatchChallenge(s, boundNode, event.nowElapsedMs, effects)
+                s = dispatchChallenge(s, targetNode, event.nowElapsedMs, effects)
             }
         }
 
@@ -856,12 +947,10 @@ class PhoneAutomationEngine(
             )
         }
 
-        // Eligible to mute in ACTIVE mode
         if (s.ownership != null) {
             return s.copy(pauseReason = PauseReason.NONE)
         }
 
-        // Check user's current audio state before claiming ownership
         if (s.systemAudio.dndActive) {
             return s.copy(pauseReason = PauseReason.USER_DND_ACTIVE)
         }
@@ -936,7 +1025,7 @@ class PhoneAutomationEngine(
 
     private fun dispatchChallenge(
         state: AutomationState,
-        boundNode: String,
+        targetNode: String,
         nowElapsedMs: Long,
         effects: MutableList<EngineEffect>
     ): AutomationState {
@@ -945,7 +1034,7 @@ class PhoneAutomationEngine(
             nonce = nonce,
             expectedSessionId = state.activeSessionId
         )
-        effects += EngineEffect.SendChallengeRequest(boundNode, req)
+        effects += EngineEffect.SendChallengeRequest(targetNode, req)
         return state.copy(
             pendingChallengeNonce = nonce,
             pendingChallengeExpiresAtElapsedMs = nowElapsedMs + state.config.challengeTimeoutMs,
@@ -964,10 +1053,16 @@ class PhoneAutomationEngine(
         if (state.config.mode == OperationMode.OFF) return PauseReason.MODE_OFF
         if (state.config.mode == OperationMode.OBSERVATION) return PauseReason.OBSERVATION_ONLY
         if (!state.config.permissionsReady) return PauseReason.MISSING_PERMISSIONS
-        if (state.config.boundNodeId.isNullOrBlank() || state.config.boundHfpKey.isNullOrBlank()) {
+        if (state.config.boundWatches.none { it.hfpKey.isNotBlank() }) {
             return PauseReason.WATCH_NOT_BOUND
         }
-        if (!state.config.ohealthConfirmed) return PauseReason.OHEALTH_UNCONFIRMED
+        val active = state.activeWatch
+        if (active != null && active.hfpKey.isBlank()) {
+            return PauseReason.WATCH_NOT_BOUND
+        }
+        if (active?.isOnePlusOHealth == true && !state.config.ohealthConfirmed) {
+            return PauseReason.OHEALTH_UNCONFIRMED
+        }
         if (!state.config.testCallConfirmed) return PauseReason.TEST_CALL_UNCONFIRMED
         return computeCommonRuntimeBlocker(state, nowElapsedMs)
     }
@@ -975,7 +1070,7 @@ class PhoneAutomationEngine(
     private fun computeObservationBlocker(state: AutomationState, nowElapsedMs: Long): PauseReason {
         if (state.stopInProgress) return PauseReason.STOPPING
         if (!state.config.permissionsReady) return PauseReason.MISSING_PERMISSIONS
-        if (state.config.boundNodeId.isNullOrBlank()) return PauseReason.WATCH_NOT_BOUND
+        if (state.config.boundWatches.isEmpty()) return PauseReason.WATCH_NOT_BOUND
         return computeCommonRuntimeBlocker(state, nowElapsedMs)
     }
 

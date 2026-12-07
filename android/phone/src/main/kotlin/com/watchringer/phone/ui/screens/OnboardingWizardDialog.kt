@@ -50,7 +50,7 @@ fun OnboardingWizardDialog(
                     text = when (step) {
                         0 -> "Мастер WatchRinger · 1/4"
                         1 -> "Разрешения · 2/4"
-                        2 -> "OHealth и OnePlus Watch 4 · 3/4"
+                        2 -> "Привязка часов Wear OS · 3/4"
                         else -> "Готово к наблюдению · 4/4"
                     },
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
@@ -62,9 +62,9 @@ fun OnboardingWizardDialog(
                 when (step) {
                     0 -> {
                         Text(
-                            text = "WatchRinger обходит проблему One UI 9 на Galaxy S23 Ultra: " +
-                                "когда OnePlus Watch 4 надеты и готовы принимать звонки по HFP, " +
-                                "телефон переводится в штатный «Без звука», а часы вибрируют штатно.",
+                            text = "WatchRinger переводит телефон в штатный «Без звука», когда " +
+                                "выбранные часы Wear OS (например, OnePlus Watch 4 или TicWatch Pro 5) " +
+                                "надеты и готовы принимать звонки по HFP, а часы вибрируют штатно.",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Text(
@@ -113,8 +113,10 @@ fun OnboardingWizardDialog(
 
                     2 -> {
                         Text(
-                            text = "1. В OHealth выключите «Отключить рингтон входящих вызовов на телефоне».\n" +
-                                "2. На вкладке «Часы» свяжите узел OnePlus Watch 4 по 6-значному коду и выберите его в списке HFP.",
+                            text = "1. На вкладке «Часы» добавьте нужные часы Wear OS по 6-значному коду " +
+                                "и выберите для них HFP-устройство.\n" +
+                                "2. Только для часов OnePlus с OHealth: выключите в OHealth «Отключить " +
+                                "рингтон входящих вызовов на телефоне».",
                             style = MaterialTheme.typography.bodySmall
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -123,7 +125,7 @@ fun OnboardingWizardDialog(
                                 onCheckedChange = onOhealthConfirmedChange
                             )
                             Text(
-                                text = "Опция приглушения звонков в OHealth выключена",
+                                text = "Для OnePlus Watch: приглушение звонков в OHealth выключено",
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }

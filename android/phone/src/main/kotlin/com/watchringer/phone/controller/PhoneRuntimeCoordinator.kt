@@ -13,6 +13,8 @@ import androidx.core.content.ContextCompat
 import com.watchringer.core.AudioOpKind
 import com.watchringer.core.AutomationConfig
 import com.watchringer.core.AutomationState
+import com.watchringer.core.BoundWatchProfile
+import com.watchringer.core.ChallengeRequestMessage
 import com.watchringer.core.ChallengeResponseMessage
 import com.watchringer.core.DiagnosticEntry
 import com.watchringer.core.DiagnosticLogBuffer
@@ -32,6 +34,7 @@ import com.watchringer.phone.service.WatchRingerForegroundService
 import com.watchringer.phone.storage.AppSettings
 import com.watchringer.phone.storage.AppSettingsStore
 import com.watchringer.phone.storage.AtomicOwnershipJournalStore
+import com.watchringer.phone.storage.detectOnePlusOHealth
 import com.watchringer.phone.wear.DiscoveredWatchNode
 import com.watchringer.phone.wear.WearDataLayerClient
 import java.security.SecureRandom
@@ -59,7 +62,7 @@ data class PhoneUiState(
     val automation: AutomationState = AutomationState(),
     val hfp: HfpSnapshot = HfpSnapshot(),
     val discoveredNodes: List<DiscoveredWatchNode> = emptyList(),
-    val boundNodeNearby: Boolean = false,
+    val nearbyNodeIds: Set<String> = emptySet(),
     val bluetoothPermissionGranted: Boolean = false,
     val notificationsPermissionGranted: Boolean = false,
     val pendingPair: PendingPairChallenge? = null,
@@ -71,8 +74,7 @@ data class PhoneUiState(
 
 /**
  * Single process-wide serialized controller owning [PhoneAutomationEngine], audio transitions,
- * atomic ownership journal, HFP monitoring, and Wear OS Data Layer messaging.
- * Runs independently of Activity lifecycle.
+ * atomic ownership journal, HFP monitoring across multiple trusted watches, and Wear OS Data Layer messaging.
  */
 class PhoneRuntimeCoordinator(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -138,7 +140,7 @@ class PhoneRuntimeCoordinator(private val context: Context) {
         scope.launch {
             runStartupRecovery()
             val settings = settingsStore.load()
-            hfpMonitor.start(settings.boundHfpAddress)
+            hfpMonitor.start(settings.boundWatches.map { it.hfpKey }.toSet())
             refreshPermissions()
             refreshWatchNodes()
             startTickerLoop()
@@ -207,17 +209,16 @@ class PhoneRuntimeCoordinator(private val context: Context) {
             val result = wearClient.discoverWatchNodes()
             mutex.withLock {
                 result.onSuccess { nodes ->
-                    val boundId = _uiState.value.settings.boundNodeId
-                    val boundNode = nodes.firstOrNull { it.id == boundId }
+                    val nearbyIds = nodes.filter { it.isNearby }.map { it.id }.toSet()
                     _uiState.value = _uiState.value.copy(
                         discoveredNodes = nodes,
-                        boundNodeNearby = boundNode?.isNearby == true
+                        nearbyNodeIds = nearbyIds
                     )
                     logBuffer.record(
                         timestampMs = System.currentTimeMillis(),
                         category = LogCategory.PROTOCOL,
                         event = "NODES_DISCOVERED",
-                        reason = "count=${nodes.size}, nearby=${boundNode?.isNearby == true}"
+                        reason = "count=${nodes.size}, nearbyCount=${nearbyIds.size}"
                     )
                     publishUiLocked()
                 }.onFailure { err ->
@@ -240,7 +241,12 @@ class PhoneRuntimeCoordinator(private val context: Context) {
 
     fun setOhealthConfirmed(confirmed: Boolean) {
         updateSettings {
-            val nextMode = if (!confirmed && it.mode == OperationMode.ACTIVE) OperationMode.OBSERVATION else it.mode
+            val needOhealth = it.hasAnyOnePlusWatch
+            val nextMode = if (!confirmed && needOhealth && it.mode == OperationMode.ACTIVE) {
+                OperationMode.OBSERVATION
+            } else {
+                it.mode
+            }
             it.copy(ohealthConfirmed = confirmed, mode = nextMode)
         }
     }
@@ -271,25 +277,49 @@ class PhoneRuntimeCoordinator(private val context: Context) {
         }
     }
 
-    fun bindHfpDevice(address: String, displayName: String) {
-        updateSettings {
-            it.copy(boundHfpAddress = address, boundHfpName = displayName)
+    fun bindHfpToWatch(nodeId: String, address: String, displayName: String) {
+        updateSettings { current ->
+            val updated = current.boundWatches.map { watch ->
+                if (watch.nodeId == nodeId) {
+                    watch.copy(
+                        hfpKey = address,
+                        hfpDisplayName = displayName,
+                        isOnePlusOHealth =
+                            watch.isOnePlusOHealth || detectOnePlusOHealth(watch.displayName, displayName)
+                    )
+                } else {
+                    watch
+                }
+            }
+            current.copy(boundWatches = updated)
         }
-        hfpMonitor.updateSelectedAddress(address)
     }
 
-    fun clearWatchBinding() {
+    fun setWatchOnePlusOHealth(nodeId: String, isOnePlus: Boolean) {
+        updateSettings { current ->
+            val updated = current.boundWatches.map { watch ->
+                if (watch.nodeId == nodeId) watch.copy(isOnePlusOHealth = isOnePlus) else watch
+            }
+            current.copy(boundWatches = updated)
+        }
+    }
+
+    fun removeBoundWatch(nodeId: String) {
+        updateSettings { current ->
+            val remaining = current.boundWatches.filterNot { it.nodeId == nodeId }
+            val nextMode = if (remaining.isEmpty()) OperationMode.OFF else current.mode
+            current.copy(boundWatches = remaining, mode = nextMode)
+        }
+    }
+
+    fun clearAllWatchBindings() {
         updateSettings {
             it.copy(
                 mode = OperationMode.OFF,
-                boundNodeId = null,
-                boundNodeName = null,
-                boundHfpAddress = null,
-                boundHfpName = null,
+                boundWatches = emptyList(),
                 testCallConfirmed = false
             )
         }
-        hfpMonitor.updateSelectedAddress(null)
     }
 
     fun startPairVerification(node: DiscoveredWatchNode) {
@@ -331,17 +361,22 @@ class PhoneRuntimeCoordinator(private val context: Context) {
 
     fun sendManualPing() {
         scope.launch {
-            val nodeId = _uiState.value.settings.boundNodeId ?: return@launch
+            val ui = _uiState.value
+            val targetWatch = ui.automation.activeWatch
+                ?: ui.settings.boundWatches.firstOrNull { it.nodeId in ui.nearbyNodeIds }
+                ?: ui.settings.boundWatches.firstOrNull()
+                ?: return@launch
+
             lastPingSentElapsedMs = SystemClock.elapsedRealtime()
             mutex.withLock {
-                _uiState.value = _uiState.value.copy(lastPingStatus = "Запрос отправлен…")
+                _uiState.value = _uiState.value.copy(lastPingStatus = "Запрос к ${targetWatch.displayName}…")
             }
             val nonce = "ping-${SystemClock.elapsedRealtime()}-${random.nextInt(10_000)}"
-            val req = com.watchringer.core.ChallengeRequestMessage(
+            val req = ChallengeRequestMessage(
                 nonce = nonce,
                 expectedSessionId = engine.state.activeSessionId
             )
-            val res = wearClient.sendMessage(nodeId, req)
+            val res = wearClient.sendMessage(targetWatch.nodeId, req)
             mutex.withLock {
                 if (res.isFailure) {
                     _uiState.value = _uiState.value.copy(
@@ -419,9 +454,11 @@ class PhoneRuntimeCoordinator(private val context: Context) {
                         if (pingStart != null && message.nonce.startsWith("ping-")) {
                             val rtt = (nowElapsed - pingStart).coerceAtLeast(0L)
                             lastPingSentElapsedMs = null
+                            val watchName = _uiState.value.settings.boundWatches
+                                .firstOrNull { it.nodeId == sourceNodeId }?.displayName ?: "Часы"
                             _uiState.value = _uiState.value.copy(
                                 lastPingRttMs = rtt,
-                                lastPingStatus = "Ответ за $rtt мс (${message.state.name})"
+                                lastPingStatus = "$watchName: $rtt мс (${message.state.name})"
                             )
                             logBuffer.record(
                                 timestampMs = nowEpoch,
@@ -452,10 +489,18 @@ class PhoneRuntimeCoordinator(private val context: Context) {
                             pending.code == message.code
                         ) {
                             if (message.accepted) {
-                                val nextSettings = _uiState.value.settings.copy(
-                                    boundNodeId = pending.targetNodeId,
-                                    boundNodeName = pending.targetNodeName
-                                )
+                                val currentList = _uiState.value.settings.boundWatches
+                                val existing = currentList.firstOrNull { it.nodeId == pending.targetNodeId }
+                                val newProfile = existing?.copy(displayName = pending.targetNodeName)
+                                    ?: BoundWatchProfile(
+                                        nodeId = pending.targetNodeId,
+                                        displayName = pending.targetNodeName,
+                                        hfpKey = "",
+                                        hfpDisplayName = "",
+                                        isOnePlusOHealth = detectOnePlusOHealth(pending.targetNodeName)
+                                    )
+                                val merged = currentList.filterNot { it.nodeId == pending.targetNodeId } + newProfile
+                                val nextSettings = _uiState.value.settings.copy(boundWatches = merged)
                                 settingsStore.save(nextSettings)
                                 _uiState.value = _uiState.value.copy(
                                     settings = nextSettings,
@@ -465,7 +510,7 @@ class PhoneRuntimeCoordinator(private val context: Context) {
                                     timestampMs = nowEpoch,
                                     category = LogCategory.PROTOCOL,
                                     event = "PAIR_CONFIRMED",
-                                    reason = "MATCHED_6_DIGIT_CODE",
+                                    reason = "WATCH_ADDED_TOTAL_${merged.size}",
                                     apiResult = "OK"
                                 )
                                 dispatchLocked(
@@ -497,15 +542,16 @@ class PhoneRuntimeCoordinator(private val context: Context) {
     fun onCapabilityChanged(nodes: List<Pair<String, Boolean>>) {
         scope.launch {
             mutex.withLock {
-                val boundId = _uiState.value.settings.boundNodeId ?: return@withLock
-                val match = nodes.firstOrNull { it.first == boundId }
-                val nearby = match?.second == true
-                _uiState.value = _uiState.value.copy(boundNodeNearby = nearby)
-                if (match == null) {
+                val presentIds = nodes.map { it.first }.toSet()
+                val nearbyIds = nodes.filter { it.second }.map { it.first }.toSet()
+                _uiState.value = _uiState.value.copy(nearbyNodeIds = nearbyIds)
+                val activeId = engine.state.activeWatchNodeId
+                if (activeId != null && activeId !in presentIds) {
                     dispatchLocked(
                         EngineEvent.WatchDisconnected(
                             nowElapsedMs = SystemClock.elapsedRealtime(),
-                            nowEpochMs = System.currentTimeMillis()
+                            nowEpochMs = System.currentTimeMillis(),
+                            nodeId = activeId
                         )
                     )
                 }
@@ -530,6 +576,7 @@ class PhoneRuntimeCoordinator(private val context: Context) {
                 val next = transform(_uiState.value.settings)
                 settingsStore.save(next)
                 _uiState.value = _uiState.value.copy(settings = next)
+                hfpMonitor.updateBoundAddresses(next.boundWatches.map { it.hfpKey }.toSet())
                 dispatchLocked(
                     EngineEvent.ConfigChanged(
                         nowElapsedMs = SystemClock.elapsedRealtime(),
@@ -545,13 +592,25 @@ class PhoneRuntimeCoordinator(private val context: Context) {
     private suspend fun onHfpUpdated(snapshot: HfpSnapshot) {
         mutex.withLock {
             _uiState.value = _uiState.value.copy(hfp = snapshot)
+            val boundKeysUpper = _uiState.value.settings.boundWatches
+                .map { it.hfpKey.uppercase() }
+                .filter { it.isNotBlank() }
+                .toSet()
+            val connectedBound = if (snapshot.bluetoothEnabled && snapshot.proxyConnected) {
+                snapshot.connectedAddresses.filter { it in boundKeysUpper }.toSet()
+            } else {
+                emptySet()
+            }
             dispatchLocked(
                 EngineEvent.HfpStateChanged(
                     nowElapsedMs = SystemClock.elapsedRealtime(),
                     nowEpochMs = System.currentTimeMillis(),
-                    hfpAvailable =
-                        snapshot.bluetoothEnabled && snapshot.proxyConnected && snapshot.selectedDeviceConnected,
-                    otherHfpDevicesCount = snapshot.otherConnectedCount
+                    connectedHfpKeys = connectedBound,
+                    otherUntrustedHfpCount = if (snapshot.bluetoothEnabled && snapshot.proxyConnected) {
+                        snapshot.untrustedConnectedCount
+                    } else {
+                        0
+                    }
                 )
             )
         }
@@ -577,8 +636,7 @@ class PhoneRuntimeCoordinator(private val context: Context) {
 
     private fun buildConfig(settings: AppSettings): AutomationConfig = AutomationConfig(
         mode = settings.mode,
-        boundNodeId = settings.boundNodeId,
-        boundHfpKey = settings.boundHfpAddress,
+        boundWatches = settings.boundWatches,
         permissionsReady = hasBluetoothPermission(),
         ohealthConfirmed = settings.ohealthConfirmed,
         testCallConfirmed = settings.testCallConfirmed,
